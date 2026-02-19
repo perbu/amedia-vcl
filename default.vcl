@@ -32,7 +32,7 @@ sub vcl_init {
     new rl = s3.director(
         "api.ece.avis.prod",
         "eu-north-1",
-        "situla.bitbit.net"
+        "https://situla.bitbit.net"
     );
     rl.set_access_key(
         auth.get("rl_aws_secret_access_key"),
@@ -43,7 +43,7 @@ sub vcl_init {
     new gcs = s3.director(
         "api-avis-ece",
         "auto",
-        "storage.googleapis.com"
+        "https://storage.googleapis.com"
     );
     gcs.set_access_key(
         auth.get("gcs_aws_secret_access_key"),
@@ -58,7 +58,7 @@ sub vcl_init {
 
 sub vcl_recv {
     # Validate the client's S3 V4 signature
-    if (!client_signer.verify()) {
+    if (!client_signer.verify(0s)) {
         return (synth(403, "Forbidden"));
     }
 
