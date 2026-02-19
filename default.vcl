@@ -1,6 +1,7 @@
 vcl 4.1;
 
 import s3;
+import kvstore;
 
 backend default none;
 
@@ -11,30 +12,43 @@ backend default none;
 # the request is restarted against the fallback (GCS).
 
 # -------------------------------------------------------------------
-# Initialization: set up client verifier and backend directors
+# Initialization: load credentials and set up backends
 # -------------------------------------------------------------------
 
 sub vcl_init {
+    # Load credentials from external config
+    new auth = kvstore.init();
+    auth.init_conf("/etc/varnish/auth.toml");
+
     # Signer for validating incoming client S3 V4 signatures
-    new client = s3.signer();
-    client.set_access_key("client-secret-key", "client-access-key-id");
-    client.set_region("us-east-1");
+    new client_signer = s3.signer();
+    client_signer.set_access_key(
+        auth.get("client_aws_secret_access_key"),
+        auth.get("client_aws_access_key_id")
+    );
+    client_signer.set_region("us-east-1");
 
     # Primary backend: Redpill-Linpro (S3-compatible)
     new rl = s3.director(
-        "rl-bucket",
+        "api.ece.avis.prod",
         "eu-north-1",
-        "s3.rl-endpoint.example.com"
+        "situla.bitbit.net"
     );
-    rl.set_access_key("rl-secret-key", "rl-access-key-id");
+    rl.set_access_key(
+        auth.get("rl_aws_secret_access_key"),
+        auth.get("rl_aws_access_key_id")
+    );
 
     # Fallback backend: Google Cloud Storage (S3 interop)
     new gcs = s3.director(
-        "gcs-bucket",
+        "api-avis-ece",
         "auto",
         "storage.googleapis.com"
     );
-    gcs.set_access_key("gcs-secret-key", "gcs-access-key-id");
+    gcs.set_access_key(
+        auth.get("gcs_aws_secret_access_key"),
+        auth.get("gcs_aws_access_key_id")
+    );
     gcs.set_provider(gcp);
 }
 
@@ -44,7 +58,7 @@ sub vcl_init {
 
 sub vcl_recv {
     # Validate the client's S3 V4 signature
-    if (!client.verify()) {
+    if (!client_signer.verify()) {
         return (synth(403, "Forbidden"));
     }
 
