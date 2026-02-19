@@ -1,0 +1,128 @@
+varnishtest "Request routing, signing, and method filtering"
+
+server s_rl {
+    rxreq
+    expect req.method == "GET"
+    expect req.url == "/bucket/photo.jpg"
+    expect req.http.Authorization ~ "AWS4-HMAC-SHA256"
+    txresp -status 200 -body "rl-content"
+
+    rxreq
+    expect req.method == "HEAD"
+    expect req.url == "/bucket/photo.jpg"
+    expect req.http.Authorization ~ "AWS4-HMAC-SHA256"
+    txresp -status 200
+} -start
+
+server s_gcs {
+} -start
+
+varnish v1 -vcl {
+    import s3;
+
+    backend default none;
+
+    sub vcl_init {
+        new rl = s3.director(
+            "test-bucket", "eu-north-1",
+            "${s_rl_addr}:${s_rl_port}"
+        );
+        rl.set_access_key("rl-test-secret", "rl-test-key-id");
+
+        new gcs = s3.director(
+            "test-bucket", "auto",
+            "${s_gcs_addr}:${s_gcs_port}"
+        );
+        gcs.set_access_key("gcs-test-secret", "gcs-test-key-id");
+        gcs.set_provider(gcp);
+    }
+
+    sub vcl_recv {
+        # Client auth skipped in tests — cannot generate valid
+        # S3 V4 signatures from varnishtest clients.
+
+        if (req.method != "GET" && req.method != "HEAD") {
+            return (synth(405, "Method Not Allowed"));
+        }
+
+        if (req.restarts > 0) {
+            set req.backend_hint = gcs.backend();
+            set req.http.X-Backend = "gcs";
+        } else {
+            set req.backend_hint = rl.backend();
+            set req.http.X-Backend = "rl";
+        }
+
+        return (pass);
+    }
+
+    sub vcl_backend_fetch {
+        unset bereq.http.Authorization;
+        unset bereq.http.X-Amz-Date;
+        unset bereq.http.X-Amz-Content-Sha256;
+    }
+
+    sub vcl_deliver {
+        if (resp.status >= 500 && req.restarts == 0 && req.http.X-Backend == "rl") {
+            return (restart);
+        }
+
+        set resp.http.X-Backend = req.http.X-Backend;
+        if (req.restarts > 0) {
+            set resp.http.X-Failover = "true";
+        }
+    }
+
+    sub vcl_synth {
+        if (resp.status == 405) {
+            set resp.http.Content-Type = "application/xml";
+            synthetic({"<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+    <Code>MethodNotAllowed</Code>
+    <Message>The specified method is not allowed.</Message>
+</Error>
+"});
+            return (deliver);
+        }
+    }
+} -start
+
+# --- Test: GET routes to RL with signed request ---
+client c1 {
+    txreq -req GET -url "/bucket/photo.jpg"
+    rxresp
+    expect resp.status == 200
+    expect resp.body == "rl-content"
+    expect resp.http.X-Backend == "rl"
+    expect resp.http.X-Failover == <undef>
+} -run
+
+# --- Test: HEAD routes to RL with signed request ---
+client c2 {
+    txreq -req HEAD -url "/bucket/photo.jpg"
+    rxresp
+    expect resp.status == 200
+    expect resp.http.X-Backend == "rl"
+} -run
+
+# --- Test: POST is rejected with 405 ---
+client c3 {
+    txreq -req POST -url "/bucket/photo.jpg"
+    rxresp
+    expect resp.status == 405
+    expect resp.http.Content-Type == "application/xml"
+} -run
+
+# --- Test: PUT is rejected with 405 ---
+client c4 {
+    txreq -req PUT -url "/bucket/photo.jpg"
+    rxresp
+    expect resp.status == 405
+} -run
+
+# --- Test: DELETE is rejected with 405 ---
+client c5 {
+    txreq -req DELETE -url "/bucket/photo.jpg"
+    rxresp
+    expect resp.status == 405
+} -run

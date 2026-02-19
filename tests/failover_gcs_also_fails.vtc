@@ -1,0 +1,74 @@
+varnishtest "When both RL and GCS fail, client gets the GCS error"
+
+server s_rl {
+    rxreq
+    txresp -status 500 -body "rl-error"
+} -start
+
+server s_gcs {
+    rxreq
+    txresp -status 502 -body "gcs-error"
+} -start
+
+varnish v1 -vcl {
+    import s3;
+
+    backend default none;
+
+    sub vcl_init {
+        new rl = s3.director(
+            "test-bucket", "eu-north-1",
+            "${s_rl_addr}:${s_rl_port}"
+        );
+        rl.set_access_key("rl-test-secret", "rl-test-key-id");
+
+        new gcs = s3.director(
+            "test-bucket", "auto",
+            "${s_gcs_addr}:${s_gcs_port}"
+        );
+        gcs.set_access_key("gcs-test-secret", "gcs-test-key-id");
+        gcs.set_provider(gcp);
+    }
+
+    sub vcl_recv {
+        if (req.method != "GET" && req.method != "HEAD") {
+            return (synth(405, "Method Not Allowed"));
+        }
+
+        if (req.restarts > 0) {
+            set req.backend_hint = gcs.backend();
+            set req.http.X-Backend = "gcs";
+        } else {
+            set req.backend_hint = rl.backend();
+            set req.http.X-Backend = "rl";
+        }
+
+        return (pass);
+    }
+
+    sub vcl_backend_fetch {
+        unset bereq.http.Authorization;
+        unset bereq.http.X-Amz-Date;
+        unset bereq.http.X-Amz-Content-Sha256;
+    }
+
+    sub vcl_deliver {
+        if (resp.status >= 500 && req.restarts == 0 && req.http.X-Backend == "rl") {
+            return (restart);
+        }
+
+        set resp.http.X-Backend = req.http.X-Backend;
+        if (req.restarts > 0) {
+            set resp.http.X-Failover = "true";
+        }
+    }
+} -start
+
+# --- Test: Both fail — client gets the GCS error ---
+client c1 {
+    txreq -req GET -url "/bucket/doomed.jpg"
+    rxresp
+    expect resp.status == 502
+    expect resp.http.X-Backend == "gcs"
+    expect resp.http.X-Failover == "true"
+} -run
